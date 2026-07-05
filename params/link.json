@@ -1,0 +1,7 @@
+{
+  "epr_rate_hz": 10000000,
+  "link_fidelity": 0.999,
+  "teleport_local_ms": 0.4,
+  "classical_latency_ms": 0.001,
+  "comm_qubits_per_side": 4
+}

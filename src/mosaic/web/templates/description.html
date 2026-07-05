@@ -1,0 +1,168 @@
+{% extends "layout.html" %}
+{% block title %}Description{% endblock %}
+{% block head_extra %}
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+{% endblock %}
+
+{% block content %}
+<article class="doc">
+
+<h2>What is MOSAIC?</h2>
+
+<p>MOSAIC is a compiler for <em>heterogeneous</em> quantum computers &mdash; machines
+where two (or more) physically different qubit modalities are wired together
+by a quantum link. Different modalities are good at different things:
+transmons are extremely fast but noisy, ion traps are extremely accurate but
+slow. A monolithic compiler would force everything onto one machine and lose;
+MOSAIC decides, phase by phase, which qubits should live on which machine to
+minimize a user-selected objective (fidelity, time, mixed:&lambda;, or an
+error-corrected space-time cost).</p>
+
+<p>Every compile produces an execution plan, an instruction stream for a
+simulated kernel, a full cost ledger (time, fidelity, EPR pairs), a diagram
+of the plan, and &mdash; crucially &mdash; a
+<strong>machine-checked proof</strong> that the compiled program computes the
+identical quantum state to the original circuit. That check runs on Qiskit&rsquo;s
+statevector simulator with teleportation expanded in deferred-measurement
+form; equivalence has to hit fidelity 1.0 &plusmn; 10<sup>&minus;9</sup>.</p>
+
+<section class="researcher-note">
+  <h3>What a quantum researcher will care about</h3>
+  <ul>
+    <li><b>Physical primitives modelled.</b> Bell-pair-mediated qubit teleportation (SWITCH, MIGRATE), Gottesman&ndash;Chuang gate teleportation for cross-machine CNOT (TELEGATE), line-topology SWAP-chain compilation for transmon 2-qubit gates with reach &gt; 1, all-to-all connectivity for the ion trap.</li>
+    <li><b>Simulated vs. abstracted.</b> Full statevector simulation via Qiskit; teleportation is expanded to its deferred-measurement unitary form (no mid-circuit measurements needed). Decoherence, calibration drift, and cross-talk are <em>not</em> individually simulated &mdash; their effect is folded into a scalar per-gate fidelity budget in the ledger.</li>
+    <li><b>What&rsquo;s verified.</b> Every compiled program is statevector-equivalent to the original at fidelity 1.0 &plusmn; 10<sup>&minus;9</sup>. MOSAIC is dominance-tested against both homogeneous baselines on the four bundled fixtures plus 50 seeded random circuits (162 automated assertions).</li>
+    <li><b>What&rsquo;s not attempted.</b> No hardware calibration ingestion (params are declarative JSON files). No logical-layer QEC compilation beyond the <a href="/spec">error-corrected space-time cost model</a>. No pre-placement circuit optimisation (Clifford simplification, template matching, T-count reduction &mdash; those live upstream in tools like Qiskit&rsquo;s transpiler).</li>
+    <li><b>How to reproduce a result.</b> Every compile writes a session directory with <code>plan.json</code>, <code>program.json</code> (the ISA stream), <code>ledger.json</code>, <code>diagram.svg</code>, <code>report.md</code>, and <code>verify.txt</code>. All are re-simulatable and grep-able.</li>
+  </ul>
+</section>
+
+<section class="cheat-sheet">
+  <h3>Cost model in one screen</h3>
+  <p>All prices for a two-qubit gate <code>g</code> with reach = |a &minus; b|:</p>
+  <pre>cx_count_T(g)  = 3·(reach - 1) + 1        # line-topology SWAP chain length
+gate_fid(g,T)  = 5 · cx_count_T(g)         # transmon fidelity units per logical CX
+gate_fid(g,I)  = 1                         # ion is all-to-all; one native CX
+gate_time_T(g) = cx_count_T(g) · {{ params.transmon.gate_time_2q_ms }} ms
+gate_time_I(g) = {{ params.ion.gate_time_2q_ms }} ms
+
+teleport_fid   = migrate_fid = telegate_fid = 6
+switch_fid(N)  = 6·N                       # whole-register teleport (baseline only)
+switch_time(N) = ceil(N/C)·τ + N/R·1000 + λ_c
+migrate_time   = telegate_time = τ + λ_c
+
+EPR: switch=N   migrate=1   telegate=1
+scalarizers:  fidelity = fid_units    time = ms    mixed:λ = fid + λ·ms</pre>
+  <p class="dim">with C = {{ params.link.comm_qubits_per_side }} (comm qubits/side),
+     τ = {{ params.link.teleport_local_ms }} ms (local teleport time),
+     R = {{ params.link.epr_rate_hz }} Hz (EPR rate),
+     λ<sub>c</sub> = {{ params.link.classical_latency_ms }} ms (classical latency).
+     Full derivations on the <a href="/spec">Spec</a> page.</p>
+</section>
+
+<h2>The two machines we currently model</h2>
+
+<div class="two-machine-grid">
+  <div class="machine-card">
+    <h3 class="machine-t">Transmon chip</h3>
+    <div class="machine-tag">fast &middot; noisy &middot; line topology</div>
+    <table class="param-table">
+      <tr><td>2-qubit gate time</td><td><code>{{ params.transmon.gate_time_2q_ms }} ms</code></td></tr>
+      <tr><td>2-qubit error rate</td><td><code>{{ params.transmon.error_2q }}</code></td></tr>
+      <tr><td>T2 coherence</td><td><code>{{ params.transmon.T2_ms }} ms</code></td></tr>
+      <tr><td>Connectivity</td><td><code>{{ params.transmon.connectivity }}</code></td></tr>
+      <tr><td>Physical qubits</td><td><code>{{ params.transmon.qubits }}</code></td></tr>
+    </table>
+    <p class="dim">Great for dense, local 2-qubit gates. Long-range gates
+      require SWAP chains (3&middot;(reach&minus;1)+1 native CXs) which blow
+      up fidelity.</p>
+  </div>
+
+  <div class="machine-card">
+    <h3 class="machine-i">Ion trap</h3>
+    <div class="machine-tag">slow &middot; accurate &middot; all-to-all</div>
+    <table class="param-table">
+      <tr><td>2-qubit gate time</td><td><code>{{ params.ion.gate_time_2q_ms }} ms</code></td></tr>
+      <tr><td>2-qubit error rate</td><td><code>{{ params.ion.error_2q }}</code></td></tr>
+      <tr><td>T2 coherence</td><td><code>{{ params.ion.T2_ms }} ms</code></td></tr>
+      <tr><td>Connectivity</td><td><code>{{ params.ion.connectivity }}</code></td></tr>
+      <tr><td>Physical qubits</td><td><code>{{ params.ion.qubits }}</code></td></tr>
+    </table>
+    <p class="dim">Great for long-range, low-error work. Every logical CX
+      costs one native gate regardless of reach, but each is ~2000x slower
+      than a transmon CX.</p>
+  </div>
+
+  <div class="machine-card">
+    <h3>Quantum link</h3>
+    <div class="machine-tag">shared EPR channel</div>
+    <table class="param-table">
+      <tr><td>EPR rate</td><td><code>{{ params.link.epr_rate_hz }} Hz</code></td></tr>
+      <tr><td>Link fidelity</td><td><code>{{ params.link.link_fidelity }}</code></td></tr>
+      <tr><td>Teleport local time</td><td><code>{{ params.link.teleport_local_ms }} ms</code></td></tr>
+      <tr><td>Classical latency</td><td><code>{{ params.link.classical_latency_ms }} ms</code></td></tr>
+      <tr><td>Comm qubits / side</td><td><code>{{ params.link.comm_qubits_per_side }}</code></td></tr>
+    </table>
+    <p class="dim">Each MIGRATE consumes 1 EPR pair, each TELEGATE consumes 1,
+      each whole-register SWITCH (baseline only) consumes N (one per qubit).</p>
+  </div>
+</div>
+
+<h2>Why heterogeneous?</h2>
+
+<p>Consider a circuit with three phases: a burst of dense local gates on
+qubits 0&ndash;3, then a long-range gate spanning qubits 0 and 9, then more
+dense work. Running everything on transmon means the long-range gate
+explodes into a 25-CX SWAP chain. Running everything on ion means the dense
+bursts take 2000&times; longer than needed. The right compilation is to
+schedule each phase on the machine that suits it, moving qubits between
+machines via quantum teleportation when the physics says it&rsquo;s worth it.</p>
+
+<p class="worked-note"><b>Smallest end-to-end example.</b> Compile
+<code>mini4.json</code> (4 qubits, 4 CX gates) under <code>mixed:30</code>:
+all-transmon costs 50 fid + 30&middot;0.001 = 50.03; all-ion costs 4 fid +
+30&middot;0.8 = 28; MOSAIC ties with all-ion at cost 28 (zero migrations,
+because ion is trivially optimal here). The verifier confirms
+statevector equivalence at fidelity 1.0 &plusmn; 10<sup>&minus;9</sup>.</p>
+
+<p>MOSAIC prices four physical operations from the params files above and
+uses those exact same prices to decide where to place each gate:</p>
+
+<ul>
+  <li><b>Local CX</b> &mdash; runs on the qubit&rsquo;s current machine. Cost = per-species gate cost.</li>
+  <li><b>MIGRATE</b> &mdash; teleport ONE qubit to the other machine. 1 EPR + teleport time.</li>
+  <li><b>TELEGATE</b> &mdash; do one CX across the link WITHOUT moving residency. 1 EPR + teleport time.</li>
+  <li><b>SWITCH</b> &mdash; teleport the WHOLE register. N EPR + N-qubit teleport time. Used only by the all-transmon / all-ion baselines for comparison; MOSAIC itself never emits SWITCH.</li>
+</ul>
+
+<h2>Compile pipeline</h2>
+
+<div class="mermaid">
+flowchart LR
+    In[circuit.json / .qasm] --> Load[Loader]
+    Load --> Prof[Profiler]
+    Prof --> Part[Partitioner]
+    Params[params/] --> CM[Cost model]
+    CM --> P[Placement planner]
+    Part --> P --> E[Emitter] --> Prog[program.json]
+    Prog --> RT[Runtime kernel]
+    RT --> Led[ledger.json]
+    Prog --> Ver[Verifier]
+    P --> Ren[Renderer] --> Svg[diagram.svg]
+</div>
+
+<p>Where to go next:</p>
+<ul>
+  <li><a href="/spec">Spec</a> &mdash; every formula, the ISA, and the exact params contract.</li>
+  <li><a href="/architecture">Architecture</a> &mdash; one line per module, the two-clock runtime,
+      and how the verifier works.</li>
+  <li><a href="/benchmarks">Benchmarks</a> &mdash; MOSAIC vs all-transmon vs all-ion across every bundled fixture.</li>
+  <li><a href="/">Playground</a> &mdash; try it now.</li>
+</ul>
+
+</article>
+{% endblock %}
+
+{% block scripts %}
+<script>mermaid.initialize({ startOnLoad: true, theme: 'dark' });</script>
+{% endblock %}

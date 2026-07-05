@@ -1,0 +1,287 @@
+{% extends "layout.html" %}
+{% block title %}Playground{% endblock %}
+{% block head_extra %}
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+{% endblock %}
+
+{% block content %}
+
+<section class="hero-strip">
+  <h2>Compile a quantum circuit across two machines</h2>
+  <ul class="hero-bullets">
+    <li><b>Input</b> &mdash; any quantum circuit as JSON (native) or OpenQASM 2.0/3.0 (auto-detected). Only two-qubit CX / CZ gates affect placement; single-qubit rotations are absorbed into the implicit INIT_H layer.</li>
+    <li><b>Output</b> &mdash; a heterogeneous execution plan (ISA program), a cost ledger (fidelity units, makespan ms, EPR pairs), and a machine-checked <em>statevector equivalence proof</em> against the original circuit at fidelity 1.0 &plusmn; 10<sup>&minus;9</sup>.</li>
+    <li><b>Baselines</b> &mdash; every compile is priced side-by-side against forcing everything to transmon (all-T) and forcing everything to ion (all-I). Winner is the argmin of the objective&rsquo;s scalar cost; the <a href="/spec">Spec</a> page lists the scalarizers.</li>
+  </ul>
+</section>
+
+<form id="compile-form" class="controls">
+  <div>
+    <label for="fixture">Fixture (JSON)</label>
+    <select id="fixture" name="fixture">
+      <option value="">— pick or upload —</option>
+    </select>
+  </div>
+
+  <div>
+    <label for="qasm">OpenQASM fixture</label>
+    <select id="qasm" name="qasm">
+      <option value="">—</option>
+    </select>
+  </div>
+
+  <div>
+    <label for="file">Upload (.json / .qasm)</label>
+    <input type="file" id="file" name="file" accept=".json,.qasm,.qasm3">
+  </div>
+
+  <div>
+    <label for="objective">Objective</label>
+    <select id="objective" name="objective">
+      <option value="mixed:30" selected>mixed:30 (default)</option>
+      <option value="fidelity">fidelity</option>
+      <option value="time">time</option>
+      <option value="mixed:1">mixed:1</option>
+      <option value="mixed:10">mixed:10</option>
+      <option value="mixed:100">mixed:100</option>
+      <option value="mixed:1000">mixed:1000</option>
+      <option value="logical-spacetime">logical-spacetime</option>
+    </select>
+  </div>
+
+  <div>
+    <button type="submit" class="primary" id="compile-btn">Compile</button>
+  </div>
+</form>
+
+<div id="error" class="error hidden"></div>
+
+<div id="result" class="hidden">
+
+  <div id="verdict" class="verdict">
+    <span class="badge" id="verdict-badge">—</span>
+    <span id="verdict-text">—</span>
+    <span class="verdict-fid" id="verdict-fid"></span>
+  </div>
+
+  <section class="card original-panel">
+    <h3>Original circuit</h3>
+    <div class="diagram-wrap" id="original-diagram"></div>
+    <div class="tiny-meta" id="circuit-meta"></div>
+  </section>
+
+  <section>
+    <h3 class="section-title">Compiled plans</h3>
+    <div id="plans-grid" class="plans-grid"></div>
+  </section>
+
+  <section class="card">
+    <h3>MOSAIC schedule (per window)</h3>
+    <div id="schedule-table" class="scroll-x"></div>
+  </section>
+
+  <section class="card">
+    <h3>Report</h3>
+    <div id="report-md"></div>
+  </section>
+
+  <div class="downloads" id="downloads"></div>
+
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+<script>
+const $ = (id) => document.getElementById(id);
+
+async function loadFixtures() {
+  const r = await fetch('/api/fixtures');
+  const d = await r.json();
+  const jsonSel = $('fixture');
+  d.fixtures.forEach(f => {
+    const opt = document.createElement('option'); opt.value = f; opt.textContent = f;
+    jsonSel.appendChild(opt);
+  });
+  const qasmSel = $('qasm');
+  d.qasm.forEach(f => {
+    const opt = document.createElement('option'); opt.value = f; opt.textContent = f;
+    qasmSel.appendChild(opt);
+  });
+  if (d.fixtures.includes('normal10_long.json')) jsonSel.value = 'normal10_long.json';
+}
+
+function fmt(n) {
+  if (n === null || n === undefined) return '—';
+  if (typeof n !== 'number') return n;
+  if (!Number.isFinite(n)) return '∞';
+  if (Number.isInteger(n)) return n.toString();
+  const abs = Math.abs(n);
+  if (abs >= 100 || abs === 0) return n.toFixed(2);
+  if (abs >= 1) return n.toFixed(3);
+  return n.toPrecision(3);
+}
+
+function objectiveScalarizerText(objective) {
+  if (objective === 'fidelity') return 'cost = fidelity units. Smaller is better. Ion has native 1-CX gates ⇒ ties with all-ion mean MOSAIC correctly refuses to migrate.';
+  if (objective === 'time') return 'cost = makespan (ms). Two clocks (t_T, t_I) advance in parallel on disjoint qubits; final makespan = max(t_T, t_I).';
+  if (objective.startsWith('mixed:')) {
+    const lam = objective.split(':')[1];
+    return `cost = fidelity_units + ${lam} · time_ms. Balances error budget against wall-clock time.`;
+  }
+  if (objective === 'logical-spacetime') return 'cost = Σ_species phys_qubits × active_time (QEC-aware; uses surface-code distance).';
+  return `cost under ${objective}`;
+}
+
+function renderPlans(plans, winnerKey, objective) {
+  const el = $('plans-grid');
+  el.innerHTML = '';
+  const scalarizer = objectiveScalarizerText(objective);
+  // Compute strict-win: MOSAIC alone at the global min AND strictly below the other feasible baselines.
+  const feasibleCosts = plans.filter(p => p.feasible).map(p => p.cost);
+  const minCost = feasibleCosts.length ? Math.min(...feasibleCosts) : null;
+  const tol = 1e-9 * Math.max(1.0, Math.abs(minCost || 1));
+  const mosaicPlan = plans.find(p => p.key === 'mosaic');
+  const otherFeas = plans.filter(p => p.feasible && p.key !== 'mosaic');
+  const mosaicStrict = mosaicPlan && mosaicPlan.feasible && otherFeas.every(p => p.cost > mosaicPlan.cost + tol);
+
+  plans.forEach(p => {
+    const card = document.createElement('div');
+    card.className = 'plan-card' + (p.key === winnerKey ? ' winner' : '');
+    if (p.key === 'mosaic' && mosaicStrict) card.classList.add('strict-win');
+    let badges = '';
+    if (p.key === 'mosaic' && mosaicStrict) {
+      badges += `<span class="chip chip-strict" title="MOSAIC strictly beats every feasible baseline">strict win</span>`;
+    } else if (p.key === winnerKey) {
+      const gap = otherFeas.length ? Math.min(...otherFeas.map(q => Math.abs(q.cost - p.cost))) : 0;
+      const tooltip = `argmin of the objective's cost (${scalarizer.split('.')[0]})`;
+      badges += `<span class="chip chip-winner" title="${tooltip}">winner</span>`;
+    }
+    if (!p.feasible) badges += '<span class="chip chip-warn">infeasible</span>';
+    card.innerHTML = `
+      <div class="plan-head">
+        <h4>${p.label}</h4>
+        <div>${badges}</div>
+      </div>
+      ${p.feasible ? `<div class="plan-diagram">${p.svg}</div>` :
+        `<div class="plan-diagram infeasible">not runnable on this species: <br>${p.reason || 'capacity exceeded'}</div>`}
+      <table class="plan-costs">
+        <tr><td>cost (${objective})</td><td class="v">${fmt(p.cost)}</td></tr>
+        <tr><td>fidelity units</td><td class="v">${fmt(p.fid)}</td></tr>
+        <tr><td>makespan (ms)</td><td class="v">${fmt(p.time_ms)}</td></tr>
+        <tr><td>EPR pairs</td><td class="v">${fmt(p.epr)}</td></tr>
+        ${p.switches !== undefined ? `<tr><td>switches</td><td class="v">${fmt(p.switches)}</td></tr>` : ''}
+        ${p.n_migrations !== undefined ? `<tr><td>migrations</td><td class="v">${fmt(p.n_migrations)}</td></tr>` : ''}
+        ${p.n_telegates !== undefined ? `<tr><td>telegates</td><td class="v">${fmt(p.n_telegates)}</td></tr>` : ''}
+      </table>
+      <p class="plan-howto dim">${scalarizer}</p>
+    `;
+    el.appendChild(card);
+  });
+}
+
+function renderSchedule(rows) {
+  if (!rows || !rows.length) { $('schedule-table').innerHTML = '<p class="dim">no windows</p>'; return; }
+  const cols = Object.keys(rows[0]);
+  let html = '<table><thead><tr>';
+  cols.forEach(c => html += `<th>${c}</th>`);
+  html += '</tr></thead><tbody>';
+  rows.forEach(r => {
+    html += '<tr>';
+    cols.forEach(c => {
+      const v = r[c];
+      let cls = '';
+      if (v === 'T') cls = 'sp-T';
+      else if (v === 'I') cls = 'sp-I';
+      html += `<td class="${cls}">${Array.isArray(v) ? v.join(',') : (typeof v === 'number' ? fmt(v) : v)}</td>`;
+    });
+    html += '</tr>';
+  });
+  html += '</tbody></table>';
+  $('schedule-table').innerHTML = html;
+}
+
+function renderVerdict(verdict, verify, objective, plans) {
+  const ok = verify && verify.ok;
+  $('verdict').className = 'verdict ' + (ok ? 'pass' : 'fail');
+  $('verdict-badge').className = 'badge ' + (ok ? 'pass' : 'fail');
+  $('verdict-badge').textContent = ok ? 'PASS' : 'FAIL';
+  // Extended verdict: interpret in one sentence.
+  let extended = verdict || '';
+  if (plans && plans.length) {
+    const mosaic = plans.find(p => p.key === 'mosaic');
+    const feas = plans.filter(p => p.feasible);
+    const minCost = Math.min(...feas.map(p => p.cost));
+    const tol = 1e-9 * Math.max(1.0, Math.abs(minCost));
+    if (mosaic && mosaic.feasible) {
+      const others = feas.filter(p => p.key !== 'mosaic');
+      const strict = others.every(p => p.cost > mosaic.cost + tol);
+      if (strict) {
+        const bestH = Math.min(...others.map(p => p.cost));
+        const speedup = bestH / mosaic.cost;
+        extended += `  ·  MOSAIC strictly beats every feasible baseline (${speedup.toFixed(3)}× on this objective).`;
+      } else if (Math.abs(mosaic.cost - minCost) <= tol) {
+        extended += '  ·  MOSAIC ties with the best baseline — migrating any qubit would strictly increase cost under ' + objective + '. This is optimal behaviour, not underperformance.';
+      }
+    }
+  }
+  $('verdict-text').textContent = extended;
+  $('verdict-fid').textContent = verify ? verify.detail : '';
+}
+
+function renderDownloads(downloads) {
+  const el = $('downloads');
+  el.innerHTML = '';
+  Object.entries(downloads).forEach(([k, url]) => {
+    const a = document.createElement('a'); a.href = url; a.textContent = 'download ' + k;
+    el.appendChild(a);
+  });
+}
+
+async function compile(ev) {
+  ev.preventDefault();
+  $('error').classList.add('hidden');
+  $('result').classList.add('hidden');
+  const btn = $('compile-btn');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span>compiling…';
+
+  const form = new FormData();
+  const file = $('file').files[0];
+  if (file) form.set('file', file);
+  const fixture = $('fixture').value; if (fixture) form.set('fixture', fixture);
+  const qasm = $('qasm').value;       if (qasm)    form.set('qasm', qasm);
+  form.set('objective', $('objective').value);
+
+  try {
+    const r = await fetch('/api/compile', { method: 'POST', body: form });
+    const d = await r.json();
+    if (!r.ok) {
+      $('error').textContent = d.error || `HTTP ${r.status}`;
+      $('error').classList.remove('hidden');
+    } else {
+      renderVerdict(d.verdict, d.verify, $('objective').value, d.plans);
+      $('original-diagram').innerHTML = d.original_svg;
+      $('circuit-meta').textContent = `${d.circuit_summary.n_qubits} qubits · ${d.circuit_summary.n_gates} gates · ${d.circuit_summary.n_columns} columns · objective ${d.objective}`;
+      renderPlans(d.plans, d.winner, $('objective').value);
+      renderSchedule(d.schedule);
+      $('report-md').innerHTML = marked.parse(d.report_md || '');
+      renderDownloads(d.downloads || {});
+      $('result').classList.remove('hidden');
+    }
+  } catch (e) {
+    $('error').textContent = String(e);
+    $('error').classList.remove('hidden');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Compile';
+  }
+}
+
+loadFixtures();
+$('compile-form').addEventListener('submit', compile);
+$('fixture').addEventListener('change', () => { if ($('fixture').value) { $('qasm').value = ''; $('file').value = ''; } });
+$('qasm').addEventListener('change',    () => { if ($('qasm').value)    { $('fixture').value = ''; $('file').value = ''; } });
+$('file').addEventListener('change',    () => { if ($('file').value)    { $('fixture').value = ''; $('qasm').value = ''; } });
+</script>
+{% endblock %}

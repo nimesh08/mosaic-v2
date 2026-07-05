@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>MOSAIC — {% block title %}heterogeneous quantum compiler{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/prismjs@1/themes/prism-tomorrow.min.css">
+  {% block head_extra %}{% endblock %}
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="logo">M</span>
+    <div>
+      <h1>MOSAIC</h1>
+      <span class="subtitle">heterogeneous quantum compiler</span>
+    </div>
+  </div>
+  <nav class="topnav">
+    <a href="/"              class="{% if nav_active == 'playground' %}active{% endif %}">Playground</a>
+    <a href="/description"   class="{% if nav_active == 'description' %}active{% endif %}">Description</a>
+    <a href="/spec"          class="{% if nav_active == 'spec' %}active{% endif %}">Spec</a>
+    <a href="/architecture"  class="{% if nav_active == 'architecture' %}active{% endif %}">Architecture</a>
+    <a href="/benchmarks"    class="{% if nav_active == 'benchmarks' %}active{% endif %}">Benchmarks</a>
+  </nav>
+</header>
+
+<main>
+  {% block content %}{% endblock %}
+</main>
+
+<footer>
+  <span>MOSAIC v0.2 — <a href="/spec">params + ISA spec</a></span>
+  <span>correctness proof via Qiskit statevector equivalence</span>
+</footer>
+
+{% block scripts %}{% endblock %}
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1/prism.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1/components/prism-python.min.js" defer></script>
+</body>
+</html>

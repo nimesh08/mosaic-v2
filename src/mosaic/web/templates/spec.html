@@ -1,0 +1,228 @@
+{% extends "layout.html" %}
+{% block title %}Spec{% endblock %}
+
+{% block content %}
+<article class="doc">
+
+<h2>Cost model formulas</h2>
+
+<p>All prices are computed in <code>src/mosaic/cost.py</code> from the params
+files. Fidelity units are <code>&minus;ln(F) &times; 1000</code>; time is in
+milliseconds; EPR pairs are counted directly.</p>
+
+<h3>Per-gate costs</h3>
+<p class="caption">Line-topology SWAP chain length for a reach-<em>r</em> gate; ion is all-to-all so its native count is always 1.</p>
+<pre>reach(g)       = |a - b|
+is_long(g)     = reach(g) &ge; 3
+cx_count_T(g)  = 3 &middot; (reach(g) - 1) + 1     # line topology SWAP chain
+gate_fid(g, T) = 5 &middot; cx_count_T(g)
+gate_fid(g, I) = 1                            # ion is all-to-all, 1 native CX
+gate_time_T(g) = cx_count_T(g) &middot; {{ params.transmon.gate_time_2q_ms }} ms
+gate_time_I(g) = 1 &middot; {{ params.ion.gate_time_2q_ms }} ms</pre>
+
+<div class="worked-box">
+  <b>Worked example &mdash; segment S2 of <code>normal10_long</code>.</b> The single
+  gate <code>[5, 1, 8]</code> has reach = |1 &minus; 8| = 7.
+  Step-by-step on transmon (line topology):
+  to bring q1 next to q8, we need 6 SWAP gates &mdash; each SWAP compiles
+  into 3 native CNOTs, so the SWAP chain costs 6 &times; 3 = 18 CNOTs;
+  then one final native CNOT executes the logical CX. Total
+  <code>cx_count_T = 3&middot;(7&minus;1) + 1 = 19</code> native CX
+  gates. Fidelity cost = 5 &middot; 19 = <b>95 units</b>; wall-clock
+  time = 19 &middot; 0.0001 = <b>0.0019 ms</b>. On ion the same logical
+  gate costs <em>1 unit</em> and 0.2 ms because ion trap has native
+  all-to-all connectivity &mdash; no SWAP chain needed. That is why
+  ion wins under <code>fidelity</code> on any circuit with even a few
+  long-reach gates. See <a href="/spec#ref-swap-routing">Bhattacharjee &amp;
+  Chattopadhyay 2024</a> for the general routing theory on linear
+  nearest-neighbor architectures.
+</div>
+
+<h3>Link-syscall costs</h3>
+<p class="caption">Prices for the three cross-machine primitives. All three carry the same fidelity budget (teleportation is a fixed local-operations cost); they differ in how much of the register they move and in how many EPR pairs they consume.</p>
+<pre>teleport_fid   = 6
+switch_fid(N)  = 6 &middot; N                                       # whole-register teleport (used by the all-transmon / all-ion baselines only)
+switch_time(N) = ceil(N/C) &middot; teleport_local + N/epr_rate &middot; 1000 + classical_latency
+migrate_fid    = 6
+migrate_time   = teleport_local + classical_latency
+telegate_fid   = 6
+telegate_time  = teleport_local + classical_latency
+EPR count: switch = N,  migrate = 1,  telegate = 1</pre>
+
+<p>with <code>C = comm_qubits_per_side = {{ params.link.comm_qubits_per_side }}</code>,
+<code>teleport_local = {{ params.link.teleport_local_ms }} ms</code>,
+<code>epr_rate = {{ params.link.epr_rate_hz }} Hz</code>,
+<code>classical_latency = {{ params.link.classical_latency_ms }} ms</code>.</p>
+
+<h2>Objectives</h2>
+
+<p class="caption">All four objectives collapse the three physical
+currencies (fidelity units, makespan ms, physical-qubit &times; time) into
+a single scalar via a linear combination &mdash; the standard
+<a href="/spec#ref-miettinen">weighted-sum scalarization</a> for
+multi-objective optimization. The compiler then argmin's over plans.
+There is NO averaging &mdash; scalarization, not average. Fidelity units
+are additive across gates because they are log-fidelities:
+<code>&minus;ln(F<sub>1</sub>&middot;F<sub>2</sub>) = &minus;ln(F<sub>1</sub>) + &minus;ln(F<sub>2</sub>)</code>
+under independent errors, which is why summing fid units is honest
+in the low-error regime (<a href="/spec#ref-nielsen-chuang">Nielsen &amp;
+Chuang &sect;9.3</a>).</p>
+
+<table class="ref-table">
+  <thead>
+    <tr><th>name</th><th>scalarizer</th><th>notes</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>fidelity</code></td><td>fid</td><td>Ignores time entirely. Prefers ion.</td></tr>
+    <tr><td><code>time</code></td><td>time_ms</td><td>Ignores fidelity. Prefers transmon.</td></tr>
+    <tr><td><code>mixed:&lambda;</code></td><td>fid + &lambda; &middot; time_ms</td><td>Default &lambda; = 30.</td></tr>
+    <tr><td><code>logical-spacetime</code></td><td>&Sigma;<sub>species</sub> phys_qubits &middot; active_time</td><td>QEC-aware; uses the surface-code distance defined below.</td></tr>
+  </tbody>
+</table>
+
+<h2>ISA reference</h2>
+
+<table class="ref-table">
+  <thead>
+    <tr><th>op</th><th>fields</th><th>semantics</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>INIT_H</code></td><td>qubits</td><td>Hadamard layer at t = 0 (implicit).</td></tr>
+    <tr><td><code>CX</code></td><td>col, a, b, species</td><td>Two-qubit gate; operands MUST be resident on the same species. Advances that species&rsquo; clock by <code>gate_time</code>, adds <code>gate_fid</code>.</td></tr>
+    <tr><td><code>SWITCH</code></td><td>target, n</td><td>Teleport EVERY live qubit to <code>target</code>. Emitted only by the whole-register baselines (all-transmon / all-ion) for the three-way comparison; MOSAIC never emits SWITCH &mdash; it uses per-qubit MIGRATE / TELEGATE instead. Barrier on both clocks; consumes <code>n</code> EPR.</td></tr>
+    <tr><td><code>MIGRATE</code></td><td>q, target</td><td>Teleport one qubit to the other machine. Sync barrier + 1 EPR.</td></tr>
+    <tr><td><code>TELEGATE</code></td><td>col, a, b, sp_a, sp_b</td><td>Execute one CX across the link without moving residency. Sync barrier + 1 EPR.</td></tr>
+    <tr><td><code>HALT</code></td><td>&mdash;</td><td>End. Ledger reports <code>time_ms = max(t_T, t_I)</code>.</td></tr>
+  </tbody>
+</table>
+
+<h2>Params contract</h2>
+
+<p>These three JSON files are the entire hardware surface. Edit them to model
+different machines.</p>
+
+<h3>params/transmon.json</h3>
+<pre>{{ params.transmon | tojson(indent=2) }}</pre>
+
+<h3>params/ion.json</h3>
+<pre>{{ params.ion | tojson(indent=2) }}</pre>
+
+<h3>params/link.json</h3>
+<pre>{{ params.link | tojson(indent=2) }}</pre>
+
+<h2>Error-corrected layer</h2>
+<p class="caption">Asymmetric surface-code distance from the standard subthreshold approximation. The estimator <code>0.1&middot;(p/p_th)^((d+1)/2)</code> follows the form of the Fowler-Mariantoni-Martinis-Cleland surface-code logical error rate below threshold (<a href="/spec#ref-fowler">Fowler et al. 2012</a>); <code>2&middot;d<sup>2</sup></code> physical qubits per logical accounts for the data lattice plus its dual.</p>
+<p>Given target logical error <code>p_L = 1e-6</code> and threshold
+<code>p_th = 0.01</code>, the compiler chooses the smallest odd surface-code
+distance <code>d</code> with <code>0.1 &middot; (p / p_th)<sup>(d+1)/2</sup> &le; p_L</code>.
+<code>phys_per_logical = 2 &middot; d<sup>2</sup></code>.
+Golden values: transmon <code>d = 33</code> &rarr; 2178 phys, 0.033 ms/cycle;
+ion <code>d = 9</code> &rarr; 162 phys, 3.6 ms/cycle. Used by the
+<code>logical-spacetime</code> objective.</p>
+
+<div class="honesty-note">
+  <b>Honesty note &mdash; constant differs slightly from Fowler et al.</b>
+  The subthreshold estimator in <code>cost.py</code> uses
+  <code>0.1 &middot; (p/p_th)<sup>(d+1)/2</sup> &le; p_L</code>. Fowler
+  et al. give a slightly less conservative constant of <b>0.03</b>; our
+  <b>0.1</b> rounds up. Same functional form; our estimated code
+  distances are 1&ndash;2 steps larger than Fowler et al. for the same
+  target logical error. This is a documented calibration choice, not
+  a bug. If you want to match Fowler et al. exactly, change one
+  constant in one line and the whole pipeline recomputes.
+</div>
+
+<h2>Where each number comes from</h2>
+
+<p>Every number MOSAIC prints has a specific physical origin. This table
+traces each family of numbers to its physical justification.</p>
+
+<table class="ref-table">
+  <thead>
+    <tr><th>Quantity</th><th>Meaning</th><th>Reference</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>fid_units = &minus;ln(F)&times;1000</code></td>
+      <td>Log-fidelity is additive under independent errors: composed operation fidelity <code>F<sub>1</sub>F<sub>2</sub></code> gives &minus;ln sum. Multiplying by 1000 keeps typical values in small integers.</td>
+      <td><a href="/spec#ref-nielsen-chuang">Nielsen &amp; Chuang &sect;9.3</a></td>
+    </tr>
+    <tr>
+      <td><code>cx_count_T(g) = 3&middot;(reach&minus;1) + 1</code></td>
+      <td>Line topology needs (reach-1) SWAPs to bring operands adjacent, each SWAP = 3 native CNOTs, then 1 more native CNOT.</td>
+      <td><a href="/spec#ref-swap-routing">Bhattacharjee &amp; Chattopadhyay 2024</a></td>
+    </tr>
+    <tr>
+      <td><code>teleport_fid = migrate_fid = telegate_fid = 6</code></td>
+      <td>Full teleport is 3 sequential 2-qubit operations on both ends of the shared Bell pair (Bell prep + entangling CX + coherent Pauli corrections). 6 units captures the fidelity budget of the local-operation stack.</td>
+      <td><a href="/spec#ref-bbcjpw">Bennett et al. 1993</a>; <a href="/spec#ref-gottesman-chuang">Gottesman &amp; Chuang 1999</a></td>
+    </tr>
+    <tr>
+      <td>Two-clock <code>makespan = max(t_T, t_I)</code></td>
+      <td>Disjoint-qubit gates commute (tensor product structure): running a transmon CX and an ion CX in parallel takes <code>max</code>, not sum. Sync barriers only at MIGRATE / TELEGATE where machines must coordinate.</td>
+      <td><a href="/spec#ref-nielsen-chuang">Nielsen &amp; Chuang &sect;2.2.8</a></td>
+    </tr>
+    <tr>
+      <td><code>code distance d</code></td>
+      <td>Subthreshold surface-code estimator; smallest odd <code>d</code> such that logical error rate is below target.</td>
+      <td><a href="/spec#ref-fowler">Fowler et al. 2012</a></td>
+    </tr>
+    <tr>
+      <td><code>phys_per_logical = 2&middot;d<sup>2</sup></code></td>
+      <td>Data lattice (<code>d&times;d</code>) plus its dual (also <code>d&times;d</code>).</td>
+      <td><a href="/spec#ref-fowler">Fowler et al. 2012</a></td>
+    </tr>
+    <tr>
+      <td>Belady eviction (furthest next use)</td>
+      <td>Optimal offline page replacement. The compiler has the full future so we can compute exact next-use distances.</td>
+      <td><a href="/spec#ref-belady">Belady 1966</a></td>
+    </tr>
+    <tr>
+      <td>Weighted-sum scalarizer <code>fid + &lambda;&middot;ms</code></td>
+      <td>Linear combination reduces multi-objective search to single-objective argmin.</td>
+      <td><a href="/spec#ref-miettinen">Miettinen 1999</a></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>References</h2>
+
+<p class="caption">Every physics and algorithm claim in MOSAIC's cost
+model traces back to a peer-reviewed paper or a standard textbook.</p>
+
+<ol class="references">
+  <li id="ref-bbcjpw">Bennett, C. H., Brassard, G., Cr&eacute;peau, C., Jozsa, R., Peres, A., Wootters, W. K.
+    <em>Teleporting an unknown quantum state via dual classical and
+    Einstein-Podolsky-Rosen channels.</em>
+    Phys. Rev. Lett. <b>70</b>, 1895 (1993).
+    <a href="https://doi.org/10.1103/PhysRevLett.70.1895" target="_blank">DOI</a></li>
+  <li id="ref-gottesman-chuang">Gottesman, D., Chuang, I. L.
+    <em>Demonstrating the viability of universal quantum computation
+    using teleportation and single-qubit operations.</em>
+    Nature <b>402</b>, 390&ndash;393 (1999).
+    <a href="https://arxiv.org/abs/quant-ph/9908010" target="_blank">arXiv:quant-ph/9908010</a></li>
+  <li id="ref-fowler">Fowler, A. G., Mariantoni, M., Martinis, J. M., Cleland, A. N.
+    <em>Surface codes: Towards practical large-scale quantum
+    computation.</em>
+    Phys. Rev. A <b>86</b>, 032324 (2012).
+    <a href="https://arxiv.org/abs/1208.0928" target="_blank">arXiv:1208.0928</a></li>
+  <li id="ref-belady">Belady, L. A.
+    <em>A study of replacement algorithms for a virtual-storage
+    computer.</em>
+    IBM Systems Journal <b>5</b>(2), 78&ndash;101 (1966).
+    <a href="https://doi.org/10.1147/sj.52.0078" target="_blank">DOI</a></li>
+  <li id="ref-nielsen-chuang">Nielsen, M. A., Chuang, I. L.
+    <em>Quantum Computation and Quantum Information.</em>
+    Cambridge University Press (2010). Chapters 2, 4, 9.</li>
+  <li id="ref-swap-routing">Bhattacharjee, D., Chattopadhyay, A.
+    <em>Algorithmic Theory of Qubit Routing in the Linear Nearest
+    Neighbor Architectures.</em>
+    ACM Trans. Quantum Computing (2024).
+    <a href="https://arxiv.org/abs/2306.10250" target="_blank">arXiv:2306.10250</a></li>
+  <li id="ref-miettinen">Miettinen, K.
+    <em>Nonlinear Multiobjective Optimization.</em>
+    Kluwer (1999). Weighted-sum scalarization.</li>
+</ol>
+
+</article>
+{% endblock %}
